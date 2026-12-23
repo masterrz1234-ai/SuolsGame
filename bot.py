@@ -1,4 +1,4 @@
-import sqlite3, random, os, threading
+import asyncio, sqlite3, random, os, threading
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update
@@ -207,7 +207,7 @@ async def cancel(update: Update, ctx):
         await update.message.reply_text(f"هزینه: {fmt(m['cancel_cost'])}"); return
     p["soul"] -= m["cancel_cost"]; save_player(p)
     c = db(); c.execute("UPDATE missions SET status='cancelled' WHERE id=?", (mid,)); c.commit(); c.close()
-    await update.message.reply_text(f"❌ لغو شد")
+    await update.message.reply_text("❌ لغو شد")
 
 async def handle_text(update: Update, ctx):
     t = update.message.text.lower()
@@ -223,6 +223,8 @@ class Health(BaseHTTPRequestHandler):
 
 def main():
     init_db()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     port = int(os.getenv("PORT", "10000"))
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", port), Health).serve_forever(), daemon=True).start()
     app = Application.builder().token(TOKEN).build()
