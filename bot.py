@@ -2,415 +2,226 @@ import asyncio, sqlite3, random, os, threading
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 
 TOKEN = os.getenv("BOT_TOKEN")
-if not TOKEN:
-    raise SystemExit("BOT_TOKEN تنظیم نشده")
-
+if not TOKEN: raise SystemExit("BOT_TOKEN نیست")
 DB = "game.db"
 
-def init_db():
-    c = sqlite3.connect(DB)
-    c.execute("""CREATE TABLE IF NOT EXISTS players(
-        uid INTEGER PRIMARY KEY, username TEXT,
-        soul INTEGER DEFAULT 1000, crystal INTEGER DEFAULT 0,
-        diamond REAL DEFAULT 0, level INTEGER DEFAULT 1, xp INTEGER DEFAULT 0,
-        mission_score INTEGER DEFAULT 0, ref_count INTEGER DEFAULT 0,
-        ref_by INTEGER, last_daily TEXT, last_hunt TEXT,
-        last_box TEXT, last_word TEXT)""")
-    c.execute("""CREATE TABLE IF NOT EXISTS player_missions(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER,
-        rank TEXT, category TEXT, soul INTEGER, crystal INTEGER,
-        cancel_cost INTEGER, duration_h REAL, started_at TEXT,
-        deadline TEXT, status TEXT DEFAULT 'active')""")
-    c.commit(); c.close()
-
 def db():
-    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
-    return c
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
 
-def get_player(uid, username=None):
+def init():
     c = db()
-    p = c.execute("SELECT * FROM players WHERE uid=?", (uid,)).fetchone()
-    if not p:
-        c.execute("INSERT INTO players(uid, username) VALUES (?,?)", (uid, username))
-        c.commit()
-        p = c.execute("SELECT * FROM players WHERE uid=?", (uid,)).fetchone()
-    elif username and p["username"] != username:
-        c.execute("UPDATE players SET username=? WHERE uid=?", (username, uid))
-        c.commit()
-        p = c.execute("SELECT * FROM players WHERE uid=?", (uid,)).fetchone()
-    c.close()
-    return dict(p)
-
-def save_player(p):
-    c = db()
-    c.execute("""UPDATE players SET soul=?, crystal=?, diamond=?, level=?, xp=?,
-        mission_score=?, ref_count=?, last_daily=?, last_hunt=?, last_box=?, last_word=?
-        WHERE uid=?""",
-        (p["soul"], p["crystal"], p["diamond"], p["level"], p["xp"],
-         p["mission_score"], p["ref_count"], p["last_daily"], p["last_hunt"],
-         p["last_box"], p["last_word"], p["uid"]))
+    c.execute("CREATE TABLE IF NOT EXISTS p(uid INTEGER PRIMARY KEY, u TEXT, s INTEGER DEFAULT 1000, cr INTEGER DEFAULT 0, dm REAL DEFAULT 0, lv INTEGER DEFAULT 1, xp INTEGER DEFAULT 0, ms INTEGER DEFAULT 0, ref INTEGER DEFAULT 0, l_d TEXT, l_h TEXT, l_b TEXT, l_w TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS m(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, r TEXT, cat TEXT, s INTEGER, cr INTEGER, cc INTEGER, dur INTEGER, st TEXT, dl TEXT, ok TEXT DEFAULT 'a')")
     c.commit(); c.close()
 
-def can_use(last, sec):
-    if not last: return True
-    return datetime.now() - datetime.fromisoformat(last) > timedelta(seconds=sec)
+def gp(uid, u=None):
+    c = db(); p = c.execute("SELECT * FROM p WHERE uid=?", (uid,)).fetchone()
+    if not p:
+        c.execute("INSERT INTO p(uid,u) VALUES (?,?)", (uid, u)); c.commit()
+        p = c.execute("SELECT * FROM p WHERE uid=?", (uid,)).fetchone()
+    c.close(); return dict(p)
+
+def sp(p):
+    c = db()
+    c.execute("UPDATE p SET s=?,cr=?,dm=?,lv=?,xp=?,ms=?,ref=?,l_d=?,l_h=?,l_b=?,l_w=? WHERE uid=?", (p["s"],p["cr"],p["dm"],p["lv"],p["xp"],p["ms"],p["ref"],p["l_d"],p["l_h"],p["l_b"],p["l_w"],p["uid"]))
+    c.commit(); c.close()
+
+def ok(t, sec):
+    if not t: return True
+    return datetime.now() - datetime.fromisoformat(t) > timedelta(seconds=sec)
 
 def now(): return datetime.now().isoformat()
-def fmt(n): return f"{int(n):,}"
+def f(n): return f"{int(n):,}"
 
-BASE_REWARDS = {"D":(500,1000,1),"C":(1000,2000,5),"B":(2000,4000,25),
-    "A":(4000,8000,125),"S":(10000,15000,200),"SS":(20000,30000,600),"SSS":(50000,150000,1800)}
-BASE_RANK = {"S-S":"S","SS-S":"SS","SS-SS":"SS","SSS-S":"SSS","SSS-SS":"SSS","SSS-SSS":"SSS"}
-SOUL_MULT = {"D+":2,"C+":2,"B+":2,"A+":2,"S-S":4.5,"SS-S":4.5,"SS-SS":4.5,"SSS-S":4.5,"SSS-SS":4.5,"SSS-SSS":4.5}
-CRYSTAL_MULT = {"D+":5,"C+":5,"B+":5,"A+":5,"S-S":10,"SS-S":10,"SS-SS":15,"SSS-S":10,"SSS-SS":15,"SSS-SSS":20}
-BASE_DUR = {"D":72,"C":72,"B":72,"A":72,"S":144,"SS":144,"SSS":144}
-SPECIAL_DUR = {"S-S":216,"SS-S":216,"SS-SS":216,"SSS-S":360,"SSS-SS":360,"SSS-SSS":360}
-CANCEL_COST = {"D":0,"D+":0,"C":0,"C+":0,"B":0,"B+":0,"A":1000,"A+":1000,
-    "S":1500,"S-S":2250,"SS":2000,"SS-S":2500,"SS-SS":3000,
-    "SSS":3000,"SSS-S":3750,"SSS-SS":4500,"SSS-SSS":6000}
-ITEM_CH = {"D":0,"C":0.05,"B":0.25,"A":0.30,"S":0.40,"SS":0.45,"SSS":0.50}
-BOX_CH = {"D":0,"C":0,"B":0.15,"A":0.20,"S":0.25,"SS":0.30,"SSS":0.30}
-SPEC_CH = {"D":0,"C":0,"B":0,"A":0,"S":0.05,"SS":0.05,"SSS":0.05}
-CATS = ["شکار (Hunt)","مبارزه (Combat)","جمع‌آوری منابع","اقتصادی","تصادفی","زنجیره‌ای","زمان‌دار"]
-REF_REWARD = 80000
-DIAMOND_BASE = 40000
-DIAMOND_HIGH = 50000
-DIAMOND_THRESHOLD = 4
-TAX = 0.10
-MAX_ACTIVE = 3
+R = {"D":(500,1000,1,72,0),"C":(1000,2000,5,72,0),"B":(2000,4000,25,72,0),"A":(4000,8000,125,72,1000),"S":(10000,15000,200,144,1500),"SS":(20000,30000,600,144,2000),"SSS":(50000,150000,1800,144,3000)}
+W = {"D":30,"C":20,"B":14,"A":8,"S":4,"SS":2,"SSS":1}
+CATS = ["شکار","مبارزه","جمع‌آوری","اقتصادی","تصادفی"]
+RB = {"S-S":"S","SS-S":"SS","SS-SS":"SS","SSS-S":"SSS","SSS-SS":"SSS","SSS-SSS":"SSS"}
+SM = {"D+":2,"C+":2,"B+":2,"A+":2,"S-S":4.5,"SS-S":4.5,"SS-SS":4.5,"SSS-S":4.5,"SSS-SS":4.5,"SSS-SSS":4.5}
+CM = {"D+":5,"C+":5,"B+":5,"A+":5,"S-S":10,"SS-S":10,"SS-SS":15,"SSS-S":10,"SSS-SS":15,"SSS-SSS":20}
 
-def weighted_rank():
-    w = {"D":30,"D+":12,"C":20,"C+":8,"B":14,"B+":5,"A":8,"A+":3,
-         "S":4,"S-S":1.5,"SS":2,"SS-S":0.8,"SS-SS":0.5,
-         "SSS":1,"SSS-S":0.4,"SSS-SS":0.25,"SSS-SSS":0.15}
-    ks = list(w.keys())
-    return random.choices(ks, weights=[w[k] for k in ks])[0]
+def pr(r):
+    if r in R:
+        lo,hi,cr,d,cc = R[r]; return (lo+hi)//2, cr, d, cc
+    b = RB[r]; lo,hi,cr,d,cc = R[b]
+    return int(((lo+hi)/2)*SM.get(r,2)), cr*CM.get(r,5), 360 if "SSS" in r else 216, int(cc*1.5)
 
-def reward_for(rank):
-    if rank in BASE_REWARDS:
-        lo, hi, cr = BASE_REWARDS[rank]
-        return dict(soul=(lo+hi)//2, crystal=cr, duration=BASE_DUR[rank],
-                    cancel=CANCEL_COST[rank], item_ch=ITEM_CH[rank],
-                    box_ch=BOX_CH[rank], spec_ch=SPEC_CH[rank])
-    base = BASE_RANK[rank]
-    lo, hi, cr = BASE_REWARDS[base]
-    return dict(
-        soul=int(((lo+hi)/2)*SOUL_MULT.get(rank,2)),
-        crystal=cr*CRYSTAL_MULT.get(rank,5),
-        duration=SPECIAL_DUR.get(rank, int(BASE_DUR[base]*1.5)),
-        cancel=CANCEL_COST.get(rank,0),
-        item_ch=ITEM_CH[base],
-        box_ch=min(1, BOX_CH[base] + (0.05 if rank.endswith("+") else 0)),
-        spec_ch=SPEC_CH[base])
+def addxp(p, x):
+    p["xp"] += x
+    while p["xp"] >= p["lv"]*100:
+        p["xp"] -= p["lv"]*100; p["lv"] += 1; p["s"] += p["lv"]*1000; p["cr"] += p["lv"]*5
 
-def add_xp(p, amount):
-    p["xp"] += amount
-    while p["xp"] >= p["level"] * 100:
-        p["xp"] -= p["level"] * 100
-        p["level"] += 1
-        p["soul"] += p["level"] * 1000
-        p["crystal"] += p["level"] * 5
-
-def main_menu_keyboard():
+def kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎯 بورد مأموریت", callback_data="board"),
-         InlineKeyboardButton("⚔ مأموریت‌های من", callback_data="missions")],
-        [InlineKeyboardButton("💰 کسب درآمد", callback_data="earn")],
-        [InlineKeyboardButton("💎 تبدیل Soul به Diamond", callback_data="convert_menu")],
-        [InlineKeyboardButton("👥 رفرال", callback_data="ref")],
-        [InlineKeyboardButton("👤 پروفایل", callback_data="me"),
-         InlineKeyboardButton("📖 راهنما", callback_data="help")]
-    ])
+        [InlineKeyboardButton("🎯 بورد", callback_data="b"), InlineKeyboardButton("⚔ مأموریت‌هام", callback_data="mm")],
+        [InlineKeyboardButton("💰 درآمد", callback_data="e")],
+        [InlineKeyboardButton("💎 تبدیل", callback_data="cv")],
+        [InlineKeyboardButton("👥 رفرال", callback_data="rf")],
+        [InlineKeyboardButton("👤 پروفایل", callback_data="me"), InlineKeyboardButton("📖 راهنما", callback_data="h")]])
 
-def earn_keyboard():
+def ekb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎁 جایزه روزانه", callback_data="daily"),
-         InlineKeyboardButton("⚔ شکار سریع", callback_data="hunt")],
-        [InlineKeyboardButton("📦 جعبه شانس", callback_data="box"),
-         InlineKeyboardButton("💬 کلمه روح", callback_data="word")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="menu")]
-    ])
-    async def start(update: Update, ctx):
-    u = update.effective_user
-    p = get_player(u.id, u.username)
-    if ctx.args and ctx.args[0].startswith("ref_"):
-        try: ref_id = int(ctx.args[0].replace("ref_",""))
-        except: ref_id = 0
-        if not p.get("ref_by") and ref_id and ref_id != u.id:
-            c = db()
-            ref = c.execute("SELECT * FROM players WHERE uid=?", (ref_id,)).fetchone()
-            if ref:
-                c.execute("UPDATE players SET soul=soul+? WHERE uid=?", (REF_REWARD, ref_id))
-                c.execute("UPDATE players SET ref_count=ref_count+1 WHERE uid=?", (ref_id,))
-                c.execute("UPDATE players SET ref_by=? WHERE uid=?", (ref_id, u.id))
-                c.commit()
-            c.close()
-            p = get_player(u.id)
-    await update.message.reply_text(
-        f"🎮 به SoulsGame خوش آمدی {u.first_name}!\n"
-        f"💰 {fmt(p['soul'])} Soul | 🔮 {fmt(p['crystal'])} Crystal | 💎 {p['diamond']:.3f} Diamond | ⭐ Lv {p['level']}\n\n"
-        f"از منوی زیر شروع کن:",
-        reply_markup=main_menu_keyboard()
-    )
+        [InlineKeyboardButton("🎁 روزانه", callback_data="d"), InlineKeyboardButton("⚔ شکار", callback_data="hu")],
+        [InlineKeyboardButton("📦 جعبه", callback_data="bx"), InlineKeyboardButton("💬 روح", callback_data="w")],
+        [InlineKeyboardButton("🔙", callback_data="menu")]])
 
-async def me(update: Update, ctx):
-    u = update.effective_user
-    p = get_player(u.id, u.username)
-    await update.message.reply_text(
-        f"👤 پروفایل {u.first_name}\n\n"
-        f"💰 Soul: {fmt(p['soul'])}\n🔮 Crystal: {fmt(p['crystal'])}\n"
-        f"💎 Diamond: {p['diamond']:.3f}\n⭐ Level: {p['level']} (XP: {p['xp']}/{p['level']*100})\n"
-        f"🏅 امتیاز مأموریت: {p['mission_score']}\n👥 رفرال: {p['ref_count']}",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 منوی اصلی", callback_data="menu")]])
-    )
+async def cmd_start(u, c):
+    us = u.effective_user; p = gp(us.id, us.username)
+    if c.args and c.args[0].startswith("ref_"):
+        try: rid = int(c.args[0].replace("ref_",""))
+        except: rid = 0
+        if rid and not p.get("ref"):
+            d = db(); r = d.execute("SELECT * FROM p WHERE uid=?", (rid,)).fetchone()
+            if r:
+                d.execute("UPDATE p SET s=s+80000, ref=ref+1 WHERE uid=?", (rid,))
+                d.execute("UPDATE p SET ref=? WHERE uid=?", (rid, us.id)); d.commit()
+            d.close(); p = gp(us.id)
+    await u.message.reply_text(f"🎮 {us.first_name}!\n💰 {f(p['s'])} Soul | 🔮 {f(p['cr'])} | 💎 {p['dm']:.3f} | ⭐ Lv{p['lv']}", reply_markup=kb())
 
-async def help_cmd(update: Update, ctx):
-    await update.message.reply_text(
-        "📖 راهنما:\n"
-        "🎯 بورد: ۷ مأموریت، حداکثر ۳ فعال\n"
-        "🏆 رتبه‌ها: D تا SSS-SSS\n"
-        "💎 تبدیل Soul به Diamond: مالیات ۱۰٪\n"
-        "👥 رفرال: ۸۰٬۰۰۰ Soul\n"
-        "💬 «روح» یا Soul بنویس تا جایزه بگیری\n\n"
-        "/start /me /board /missions /daily /hunt /box /word /ref /convert /help",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 منوی اصلی", callback_data="menu")]])
-    )
+async def cmd_me(u, c):
+    us = u.effective_user; p = gp(us.id, us.username)
+    await u.message.reply_text(f"👤 {us.first_name}\n💰 {f(p['s'])}\n🔮 {f(p['cr'])}\n💎 {p['dm']:.3f}\n⭐ Lv{p['lv']} (XP {p['xp']}/{p['lv']*100})\n🏅 {p['ms']}\n👥 {p['ref']}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
 
-async def board(update: Update, ctx):
-    u = update.effective_user
-    c = db()
-    active = c.execute("SELECT * FROM player_missions WHERE uid=? AND status='active'", (u.id,)).fetchall()
-    c.close()
-    if len(active) >= MAX_ACTIVE:
-        await update.message.reply_text("⚠️ حداکثر ۳ مأموریت فعال!", reply_markup=main_menu_keyboard())
-        return
-    need = 3 - len(active)
-    lines = ["🎯 بورد مأموریت جدید:\n"]
-    for _ in range(need):
-        rank = weighted_rank()
-        rw = reward_for(rank)
-        cat = random.choice(CATS)
-        c = db()
-        c.execute("""INSERT INTO player_missions(uid,rank,category,soul,crystal,cancel_cost,duration_h,started_at,deadline,status)
-                     VALUES (?,?,?,?,?,?,?,?,?,'active')""",
-                  (u.id, rank, cat, rw["soul"], rw["crystal"], rw["cancel"], rw["duration"],
-                   now(), (datetime.now()+timedelta(hours=rw["duration"])).isoformat()))
-        c.commit()
-        mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
-        c.close()
-        lines.append(f"#{mid} | {rank} | {cat}\n💰 {fmt(rw['soul'])} | 🔮 {fmt(rw['crystal'])} | ⏱ {rw['duration']}س\n")
-    await update.message.reply_text("\n".join(lines) + "\n/complete ID برای تکمیل")
+async def cmd_help(u, c):
+    await u.message.reply_text("/start /me /board /missions /daily /hunt /box /word /convert /ref\n\n💬 بنویس «روح» یا Soul\n🎯 بورد: ۷ مأموریت، ۳ فعال\n🏆 D تا SSS-SSS", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
 
-async def missions(update: Update, ctx):
-    u = update.effective_user
-    c = db()
-    rows = c.execute("SELECT * FROM player_missions WHERE uid=? AND status='active' ORDER BY id", (u.id,)).fetchall()
-    c.close()
-    if not rows:
-        await update.message.reply_text("مأموریتی نداری. /board بزن."); return
-    txt = "⚔ مأموریت‌های فعال:\n\n"
+async def cmd_board(u, c):
+    us = u.effective_user; d = db()
+    act = d.execute("SELECT * FROM m WHERE uid=? AND ok='a'", (us.id,)).fetchall(); d.close()
+    if len(act) >= 3:
+        await u.message.reply_text("⚠️ حداکثر ۳ فعال!"); return
+    txt = "🎯 مأموریت‌های جدید:\n\n"
+    for _ in range(3-len(act)):
+        r = random.choices(list(W), weights=[W[k] for k in W])[0]
+        s,cr,dur,cc = pr(r); cat = random.choice(CATS)
+        d = db()
+        d.execute("INSERT INTO m(uid,r,cat,s,cr,cc,dur,st,dl) VALUES (?,?,?,?,?,?,?,?,?)",
+                  (us.id, r, cat, s, cr, cc, dur, now(), (datetime.now()+timedelta(hours=dur)).isoformat()))
+        d.commit(); mid = d.execute("SELECT last_insert_rowid()").fetchone()[0]; d.close()
+        txt += f"#{mid} [{r}] {cat}\n💰 {f(s)} | 🔮 {f(cr)} | ⏱ {dur}س\n\n"
+    await u.message.reply_text(txt + "/complete ID")
+
+async def cmd_missions(u, c):
+    us = u.effective_user; d = db()
+    rows = d.execute("SELECT * FROM m WHERE uid=? AND ok='a'", (us.id,)).fetchall(); d.close()
+    if not rows: await u.message.reply_text("خالی. /board بزن"); return
+    txt = "⚔ فعال‌ها:\n\n"
     for r in rows:
-        rem = (datetime.fromisoformat(r["deadline"]) - datetime.now()).total_seconds()
-        st = f"⏳ {int(rem//3600)}س" if rem > 0 else "✅ آماده"
-        txt += f"#{r['id']} | {r['rank']} | {r['category']} | {st}\n"
-    await update.message.reply_text(txt + "\n/complete ID | /cancel ID")
+        rem = (datetime.fromisoformat(r["dl"])-datetime.now()).total_seconds()
+        st = f"⏳{int(rem//3600)}س" if rem>0 else "✅آماده"
+        txt += f"#{r['id']} [{r['r']}] {r['cat']} {st}\n"
+    await u.message.reply_text(txt + "/complete ID | /cancel ID")
 
-async def complete(update: Update, ctx):
-    u = update.effective_user
-    if not ctx.args:
-        await update.message.reply_text("/complete ID"); return
-    try: mid = int(ctx.args[0])
-    except: await update.message.reply_text("ID نامعتبر"); return
-    c = db()
-    m = c.execute("SELECT * FROM player_missions WHERE id=? AND uid=? AND status='active'", (mid, u.id)).fetchone()
-    c.close()
-    if not m:
-        await update.message.reply_text("یافت نشد"); return
-    if datetime.now() < datetime.fromisoformat(m["deadline"]):
-        await update.message.reply_text("⏳ هنوز آماده نیست"); return
-    p = get_player(u.id)
-    p["soul"] += m["soul"]; p["crystal"] += m["crystal"]; p["mission_score"] += 1
-    add_xp(p, 50); save_player(p)
-    c = db(); c.execute("UPDATE player_missions SET status='done' WHERE id=?", (mid,)); c.commit(); c.close()
-    await update.message.reply_text(f"✅ +{fmt(m['soul'])} Soul +{fmt(m['crystal'])} Crystal\n💰 {fmt(p['soul'])}")
+async def cmd_complete(u, c):
+    us = u.effective_user
+    if not c.args: await u.message.reply_text("/complete ID"); return
+    try: mid = int(c.args[0])
+    except: await u.message.reply_text("ID بد"); return
+    d = db(); m = d.execute("SELECT * FROM m WHERE id=? AND uid=? AND ok='a'", (mid, us.id)).fetchone(); d.close()
+    if not m: await u.message.reply_text("یافت نشد"); return
+    if datetime.now() < datetime.fromisoformat(m["dl"]): await u.message.reply_text("⏳"); return
+    p = gp(us.id); p["s"] += m["s"]; p["cr"] += m["cr"]; p["ms"] += 1; addxp(p, 50); sp(p)
+    d = db(); d.execute("UPDATE m SET ok='d' WHERE id=?", (mid,)); d.commit(); d.close()
+    await u.message.reply_text(f"✅ +{f(m['s'])} Soul +{f(m['cr'])} Crystal\n💰 {f(p['s'])}")
 
-async def cancel(update: Update, ctx):
-    u = update.effective_user
-    if not ctx.args:
-        await update.message.reply_text("/cancel ID"); return
-    try: mid = int(ctx.args[0])
-    except: await update.message.reply_text("ID نامعتبر"); return
-    c = db()
-    m = c.execute("SELECT * FROM player_missions WHERE id=? AND uid=? AND status='active'", (mid, u.id)).fetchone()
-    c.close()
-    if not m:
-        await update.message.reply_text("یافت نشد"); return
-    p = get_player(u.id)
-    if p["soul"] < m["cancel_cost"]:
-        await update.message.reply_text(f"هزینه: {fmt(m['cancel_cost'])}"); return
-    p["soul"] -= m["cancel_cost"]; save_player(p)
-    c = db(); c.execute("UPDATE player_missions SET status='cancelled' WHERE id=?", (mid,)); c.commit(); c.close()
-    await update.message.reply_text(f"❌ لغو شد")
+async def cmd_cancel(u, c):
+    us = u.effective_user
+    if not c.args: await u.message.reply_text("/cancel ID"); return
+    try: mid = int(c.args[0])
+    except: await u.message.reply_text("ID بد"); return
+    d = db(); m = d.execute("SELECT * FROM m WHERE id=? AND uid=? AND ok='a'", (mid, us.id)).fetchone(); d.close()
+    if not m: await u.message.reply_text("یافت نشد"); return
+    p = gp(us.id)
+    if p["s"] < m["cc"]: await u.message.reply_text(f"هزینه {f(m['cc'])}"); return
+    p["s"] -= m["cc"]; sp(p)
+    d = db(); d.execute("UPDATE m SET ok='c' WHERE id=?", (mid,)); d.commit(); d.close()
+    await u.message.reply_text("❌ لغو شد")
 
-async def daily(update: Update, ctx):
-    u = update.effective_user; p = get_player(u.id)
-    if not can_use(p["last_daily"], 86400):
-        await update.message.reply_text("⏳ ۲۴ ساعت"); return
-    r = random.randint(2000, 5000)
-    p["soul"] += r; p["last_daily"] = now(); add_xp(p, 50); save_player(p)
-    await update.message.reply_text(f"🎁 +{fmt(r)} Soul\n💰 {fmt(p['soul'])}")
+async def earn(u, c, kind):
+    us = u.effective_user; p = gp(us.id); t = datetime.now()
+    if kind == "d":
+        if not ok(p["l_d"], 86400): await u.message.reply_text("⏳ ۲۴س"); return
+        r = random.randint(2000, 5000); p["l_d"] = now(); addxp(p, 50)
+    elif kind == "hu":
+        if not ok(p["l_h"], 1800): await u.message.reply_text("⏳ ۳۰د"); return
+        r = random.randint(100, 800); p["l_h"] = now(); addxp(p, 10)
+    elif kind == "bx":
+        if not ok(p["l_b"], 7200): await u.message.reply_text("⏳ ۲س"); return
+        r = 10000 if random.random()<.05 else (3000 if random.random()<.2 else random.randint(500,1500))
+        p["l_b"] = now(); addxp(p, 20); p["cr"] += r//1000
+    else:
+        if not ok(p["l_w"], 300): await u.message.reply_text("⏳ ۵د"); return
+        r = random.randint(10, 50); p["l_w"] = now(); addxp(p, 5)
+    p["s"] += r; sp(p)
+    await u.message.reply_text(f"+{f(r)} Soul\n💰 {f(p['s'])}")
 
-async def hunt(update: Update, ctx):
-    u = update.effective_user; p = get_player(u.id)
-    if not can_use(p["last_hunt"], 1800):
-        await update.message.reply_text("⏳ هر ۳۰ دقیقه"); return
-    r = random.randint(100, 800)
-    p["soul"] += r; p["last_hunt"] = now(); add_xp(p, 10); save_player(p)
-    await update.message.reply_text(f"⚔ +{fmt(r)} Soul\n💰 {fmt(p['soul'])}")
+async def cmd_daily(u,c): await earn(u,c,"d")
+async def cmd_hunt(u,c): await earn(u,c,"hu")
+async def cmd_box(u,c): await earn(u,c,"bx")
+async def cmd_word(u,c): await earn(u,c,"w")
 
-async def box(update: Update, ctx):
-    u = update.effective_user; p = get_player(u.id)
-    if not can_use(p["last_box"], 7200):
-        await update.message.reply_text("⏳ هر ۲ ساعت"); return
-    if random.random() < 0.05: r, m = 10000, "🎉"
-    elif random.random() < 0.2: r, m = 3000, "✨"
-    else: r, m = random.randint(500, 1500), "📦"
-    p["soul"] += r; p["crystal"] += r // 1000
-    p["last_box"] = now(); add_xp(p, 20); save_player(p)
-    await update.message.reply_text(f"{m} +{fmt(r)} Soul\n💰 {fmt(p['soul'])}")
+async def cmd_convert(u, c):
+    us = u.effective_user; p = gp(us.id)
+    if not c.args: await u.message.reply_text("/convert 40000"); return
+    try: a = int(c.args[0])
+    except: await u.message.reply_text("عدد بد"); return
+    if a < 40000: await u.message.reply_text("حداقل ۴۰٬۰۰۰"); return
+    if p["s"] < a: await u.message.reply_text("موجودی کم"); return
+    net = a*.9
+    dm = net/40000 if net<=160000 else 4+(net-160000)/50000
+    dm = round(dm, 3)
+    if dm<.001: await u.message.reply_text("کم"); return
+    p["s"] -= a; p["dm"] += dm; sp(p)
+    await u.message.reply_text(f"💎 {dm}\n💰 {f(p['s'])}")
 
-async def word(update: Update, ctx):
-    u = update.effective_user; p = get_player(u.id)
-    if not can_use(p["last_word"], 300):
-        await update.message.reply_text("⏳ هر ۵ دقیقه"); return
-    r = random.randint(10, 50)
-    p["soul"] += r; p["last_word"] = now(); add_xp(p, 5); save_player(p)
-    await update.message.reply_text(f"💬 +{r} Soul\n💰 {fmt(p['soul'])}")
+async def cmd_ref(u, c):
+    us = u.effective_user; p = gp(us.id)
+    bu = (await c.bot.get_me()).username
+    await u.message.reply_text(f"👥 https://t.me/{bu}?start=ref_{us.id}\nهر نفر: ۸۰٬۰۰۰\nتعداد: {p['ref']}")
 
-async def convert(update: Update, ctx):
-    u = update.effective_user; p = get_player(u.id)
-    if not ctx.args:
-        await update.message.reply_text("/convert 40000"); return
-    try: amt = int(ctx.args[0])
-    except: await update.message.reply_text("مقدار نامعتبر"); return
-    if amt < DIAMOND_BASE:
-        await update.message.reply_text("حداقل ۴۰٬۰۰۰"); return
-    if p["soul"] < amt:
-        await update.message.reply_text(f"موجودی: {fmt(p['soul'])}"); return
-    net = amt * (1 - TAX)
-    max_base = DIAMOND_THRESHOLD * DIAMOND_BASE
-    diamonds = net / DIAMOND_BASE if net <= max_base else DIAMOND_THRESHOLD + (net - max_base) / DIAMOND_HIGH
-    diamonds = round(diamonds, 3)
-    if diamonds < 0.001:
-        await update.message.reply_text("کمتر از ۰٫۰۰۱"); return
-    p["soul"] -= amt; p["diamond"] += diamonds; save_player(p)
-    await update.message.reply_text(f"💎 {diamonds} Diamond\n💰 {fmt(p['soul'])} Soul")
+async def cb(u, c):
+    q = u.callback_query; await q.answer(); d = q.data; us = q.from_user
+    if d == "menu": await q.edit_message_text("🎮 منو:", reply_markup=kb())
+    elif d == "e": await q.edit_message_text("💰 درآمد:", reply_markup=ekb())
+    elif d == "me":
+        p = gp(us.id)
+        await q.edit_message_text(f"👤 {f(p['s'])}💰 {f(p['cr'])}🔮 {p['dm']:.3f}💎 Lv{p['lv']}⭐", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
+    elif d == "h": await q.edit_message_text("راهنما: /help", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
+    elif d == "b": await q.edit_message_text("از /board استفاده کن", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
+    elif d == "mm": await q.edit_message_text("از /missions استفاده کن", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
+    elif d == "cv": await q.edit_message_text("💎 /convert 40000", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
+    elif d == "rf":
+        p = gp(us.id); bu = (await c.bot.get_me()).username
+        await q.edit_message_text(f"👥 https://t.me/{bu}?start=ref_{us.id}\nتعداد: {p['ref']}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
+    elif d in ("d","hu","bx","w"):
+        p = gp(us.id); mp = {"d":("l_d",86400,2000,5000),"hu":("l_h",1800,100,800),"bx":("l_b",7200,500,1500),"w":("l_w",300,10,50)}
+        k, sec, lo, hi = mp[d]
+        if not ok(p[k], sec): await q.edit_message_text("⏳", reply_markup=ekb()); return
+        r = random.randint(lo, hi); p[k] = now(); p["s"] += r; sp(p)
+        await q.edit_message_text(f"+{f(r)}\n💰 {f(p['s'])}", reply_markup=ekb())
 
-async def ref(update: Update, ctx):
-    u = update.effective_user; p = get_player(u.id)
-    bot_username = (await ctx.bot.get_me()).username
-    link = f"https://t.me/{bot_username}?start=ref_{u.id}"
-    await update.message.reply_text(
-        f"👥 لینک رفرال:\n{link}\n\nهر دعوت: {fmt(REF_REWARD)} Soul\nتعداد: {p['ref_count']}")
-
-async def callback_handler(update: Update, ctx):
-    q = update.callback_query
-    await q.answer()
-    data = q.data
-    if data == "menu":
-        await q.edit_message_text("🎮 منوی اصلی:", reply_markup=main_menu_keyboard())
-    elif data == "board":
-        await q.edit_message_text("از دستور /board استفاده کن")
-    elif data == "missions":
-        await q.edit_message_text("از دستور /missions استفاده کن")
-    elif data == "me":
-        u = q.from_user; p = get_player(u.id)
-        await q.edit_message_text(
-            f"👤 {u.first_name}\n💰 {fmt(p['soul'])}\n🔮 {fmt(p['crystal'])}\n💎 {p['diamond']:.3f}\n⭐ Lv {p['level']}",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
-    elif data == "help":
-        await q.edit_message_text("از /help استفاده کن", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
-    elif data == "earn":
-        await q.edit_message_text("💰 کسب درآمد:", reply_markup=earn_keyboard())
-    elif data == "daily":
-        await handle_earn(q, "daily")
-    elif data == "hunt":
-        await handle_earn(q, "hunt")
-    elif data == "box":
-        await handle_earn(q, "box")
-    elif data == "word":
-        await handle_earn(q, "word")
-    elif data == "ref":
-        u = q.from_user; p = get_player(u.id)
-        bot_username = (await ctx.bot.get_me()).username
-        link = f"https://t.me/{bot_username}?start=ref_{u.id}"
-        await q.edit_message_text(f"👥 {link}\nتعداد: {p['ref_count']}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
-    elif data == "convert_menu":
-        await q.edit_message_text("💎 /convert 40000", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙", callback_data="menu")]]))
-
-async def handle_earn(q, kind):
-    u = q.from_user; p = get_player(u.id)
-    if kind == "daily":
-        if not can_use(p["last_daily"], 86400):
-            await q.edit_message_text("⏳ ۲۴ ساعت", reply_markup=earn_keyboard()); return
-        r = random.randint(2000, 5000)
-        p["soul"] += r; p["last_daily"] = now(); add_xp(p, 50); save_player(p)
-        await q.edit_message_text(f"🎁 +{fmt(r)}\n💰 {fmt(p['soul'])}", reply_markup=earn_keyboard())
-    elif kind == "hunt":
-        if not can_use(p["last_hunt"], 1800):
-            await q.edit_message_text("⏳ ۳۰ دقیقه", reply_markup=earn_keyboard()); return
-        r = random.randint(100, 800)
-        p["soul"] += r; p["last_hunt"] = now(); add_xp(p, 10); save_player(p)
-        await q.edit_message_text(f"⚔ +{fmt(r)}\n💰 {fmt(p['soul'])}", reply_markup=earn_keyboard())
-    elif kind == "box":
-        if not can_use(p["last_box"], 7200):
-            await q.edit_message_text("⏳ ۲ ساعت", reply_markup=earn_keyboard()); return
-        r = random.randint(500, 1500)
-        p["soul"] += r; p["last_box"] = now(); add_xp(p, 20); save_player(p)
-        await q.edit_message_text(f"📦 +{fmt(r)}\n💰 {fmt(p['soul'])}", reply_markup=earn_keyboard())
-    elif kind == "word":
-        if not can_use(p["last_word"], 300):
-            await q.edit_message_text("⏳ ۵ دقیقه", reply_markup=earn_keyboard()); return
-        r = random.randint(10, 50)
-        p["soul"] += r; p["last_word"] = now(); add_xp(p, 5); save_player(p)
-        await q.edit_message_text(f"💬 +{r}\n💰 {fmt(p['soul'])}", reply_markup=earn_keyboard())
-
-async def handle_text(update: Update, ctx):
-    t = update.message.text.lower()
-    if "روح" in t or "soul" in t:
-        await word(update, ctx)
+async def htxt(u, c):
+    if "روح" in u.message.text.lower() or "soul" in u.message.text.lower():
+        await cmd_word(u, c)
 
 class Health(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
     def log_message(self, *a): pass
 
 def main():
-    init_db()
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    init()
+    asyncio.set_event_loop(asyncio.new_event_loop())
     port = int(os.getenv("PORT", "10000"))
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", port), Health).serve_forever(), daemon=True).start()
     app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("me", me))
-    app.add_handler(CommandHandler("board", board))
-    app.add_handler(CommandHandler("missions", missions))
-    app.add_handler(CommandHandler("complete", complete))
-    app.add_handler(CommandHandler("cancel", cancel))
-    app.add_handler(CommandHandler("daily", daily))
-    app.add_handler(CommandHandler("hunt", hunt))
-    app.add_handler(CommandHandler("box", box))
-    app.add_handler(CommandHandler("word", word))
-    app.add_handler(CommandHandler("convert", convert))
-    app.add_handler(CommandHandler("ref", ref))
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    print("🤖 ربات روشن شد")
+    for cmd, fn in [("start",cmd_start),("me",cmd_me),("help",cmd_help),("board",cmd_board),("missions",cmd_missions),("complete",cmd_complete),("cancel",cmd_cancel),("daily",cmd_daily),("hunt",cmd_hunt),("box",cmd_box),("word",cmd_word),("convert",cmd_convert),("ref",cmd_ref)]:
+        app.add_handler(CommandHandler(cmd, fn))
+    app.add_handler(CallbackQueryHandler(cb))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, htxt))
+    print("🤖 Ready")
     app.run_polling()
 
 if __name__ == "__main__":
