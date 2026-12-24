@@ -7,7 +7,7 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Mess
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN: raise SystemExit("BOT_TOKEN نیست")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-DB = "game.db"
+DB = os.getenv("DB_PATH", "/data/game.db")
 
 # --- ۱۷ رتبه و پاداش‌های سند ---
 BASE_REWARDS = {
@@ -39,6 +39,9 @@ ULT_CRYSTAL = 100_000
 ULT_XP = 300
 MIN_GROUP_MEMBERS = 15
 
+SHOP_PER_PAGE = 8
+TOP_PER_PAGE = 10
+
 CLASSES = {
     "Mage": {"t":"🧙 Mage (زن)", "hp":100, "a":18, "d":6, "m":25},
     "Paladin": {"t":"🛡 Paladin (زن)", "hp":140, "a":14, "d":14, "m":12},
@@ -65,13 +68,11 @@ SKILL_EFFECTS = {
     "Iron Will":      {"def_bonus": 6,   "desc": "+۶ دفاع"},
     "Taunt":          {"dmg_reduce": 0.10,"desc": "۱۰٪ کاهش آسیب"},
 }
-# سقف‌های تعادل
 MAX_DMG_MULT = 1.30
 MAX_DMG_REDUCE = 0.30
 
-# --- Cache برای تعداد اعضای گروه ---
-_group_cache = {}  # chat_id -> (count, ts)
-GROUP_CACHE_TTL = 300  # ۵ دقیقه
+_group_cache = {}
+GROUP_CACHE_TTL = 300
 
 def db():
     c = sqlite3.connect(DB, timeout=15)
@@ -112,13 +113,11 @@ def init_db():
     c.execute("""CREATE TABLE IF NOT EXISTS give_log(
         id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER, target_uid INTEGER,
         amount INTEGER, ts TEXT)""")
-    # --- Migration: ستون‌های جدید اگه جدول قدیمی بود ---
     cols = [r["name"] for r in c.execute("PRAGMA table_info(players)").fetchall()]
     if "ref_pending" not in cols:
         c.execute("ALTER TABLE players ADD COLUMN ref_pending INTEGER DEFAULT 0")
     if "ref_released" not in cols:
         c.execute("ALTER TABLE players ADD COLUMN ref_released INTEGER DEFAULT 0")
-        # اگه کاربر قبلاً رفرال داشته و مأموریت کامل کرده، released=1 کن
         c.execute("UPDATE players SET ref_released=1 WHERE mission_score > 0 AND ref_pending = 0")
     c.commit(); c.close()
 
@@ -140,7 +139,6 @@ def get_player(uid, username=None):
     return dict(p)
 
 def save_player(p):
-    """ذخیره امن — فقط ستون‌های غیرحساس (ref_* فقط با تابع اتمیک)"""
     c = db()
     c.execute("""UPDATE players SET soul=?, crystal=?, diamond=?, level=?, xp=?,
         mission_score=?, refresh_count=?, class=?, skill_points=?, skills=?,
@@ -209,15 +207,12 @@ def generate_board_for(uid):
     return created
 
 def grant_item(uid, quality):
-    """آیتم واقعی با کیفیت مطابق رتبه — اگه نبود، پیش‌فرض با همون کیفیت"""
     c = db()
     it = c.execute("SELECT * FROM item_catalog WHERE owner_only=0 AND quality=? ORDER BY RANDOM() LIMIT 1",
                    (quality,)).fetchone()
     if not it:
-        # fallback: هر آیتم موجود
         it = c.execute("SELECT * FROM item_catalog WHERE owner_only=0 ORDER BY RANDOM() LIMIT 1").fetchone()
     if not it:
-        # آیتم پیش‌فرض با کیفیت درخواستی
         c.execute("INSERT INTO item_catalog(name,quality,price_soul,price_crystal,owner_only) VALUES (?,?,?,?,0)",
                   ("قطعه روح", quality, 1000, 0))
         c.commit()
@@ -227,7 +222,6 @@ def grant_item(uid, quality):
     return it["name"], it["quality"]
 
 def release_ref_pending(uid):
-    """آزادسازی پاداش رفرال در اولین مأموریت — امن و اتمیک"""
     c = db()
     row = c.execute("SELECT ref_pending, ref_released FROM players WHERE uid=?", (uid,)).fetchone()
     if not row or row["ref_released"] or row["ref_pending"] <= 0:
@@ -238,6 +232,12 @@ def release_ref_pending(uid):
               (amt, uid))
     c.commit(); c.close()
     return amt
+
+async def _send(update_or_q, text, reply_markup=None):
+    if hasattr(update_or_q, "message") and update_or_q.message:
+        await update_or_q.message.reply_text(text, reply_markup=reply_markup)
+    else:
+        await update_or_q.edit_message_text(text, reply_markup=reply_markup)
 
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
@@ -288,12 +288,10 @@ async def cmd_start(update: Update, ctx):
             c = db()
             ref = c.execute("SELECT * FROM players WHERE uid=?", (ref_id,)).fetchone()
             if ref:
-                # ثبت pending — در اولین مأموریت آزاد می‌شود
                 c.execute("""UPDATE players SET ref_pending = ref_pending + ?,
                              ref_count = ref_count + 1 WHERE uid=?""", (REF_REWARD, ref_id))
                 c.execute("UPDATE players SET ref_by=? WHERE uid=?", (ref_id, u.id))
                 c.commit()
-                # اگه کاربر دعوت‌شده قبلاً مأموریت کامل کرده، فوراً آزاد کن
                 if p["mission_score"] > 0:
                     release_ref_pending(ref_id)
             c.close()
@@ -326,16 +324,15 @@ async def cmd_help(update: Update, ctx):
         "🔄 /refresh — بورد جدید (هر ۴ ساعت)\n"
         "💰 /daily /hunt /box /word\n"
         "💎 /convert AMOUNT — تبدیل Soul به Diamond\n"
-        "   نرخ: هر ۴۰,۰۰۰ Soul = ۱ Diamond (تا ۴)\n"
-        "   بالای ۴: هر ۵۰,۰۰۰ Soul = ۱ Diamond\n"
-        "   مالیات ۱۰٪ روی AMOUNT اعمال می‌شود\n"
+        "   نرخ: ۴۰k → ۱ Diamond (تا ۴) | ۵۰k → ۱ Diamond (بالای ۴)\n"
+        "   مالیات ۱۰٪ روی مبلغ ورودی\n"
         "💎 /sell AMOUNT — فروش Diamond به Soul (مالیات ۱۰٪)\n"
         "🏫 /class /learn NAME — کلاس و مهارت\n"
         "⚔ /fight — مبارزه (مهارت‌ها فعال)\n"
         "👥 /ref — لینک رفرال (پاداش با اولین مأموریت)\n"
         "🏆 /ult — رویداد ULT (سقف برنده)\n"
         "🛒 /shop /inv — فروشگاه و موجودی\n"
-        "📊 /top — برترین‌ها\n"
+        "📊 /top — برترین‌ها (صفحه‌بندی)\n"
         "👑 /Own — پنل مالک (فقط مالک)\n\n"
         "💬 در گروه‌های ۱۵+ نفره بنویس «روح» یا Soul تا جایزه بگیری!",
         reply_markup=back_keyboard())
@@ -391,7 +388,6 @@ async def cmd_complete(update: Update, ctx):
     p = get_player(u.id)
     drops = []
 
-    # --- آیتم واقعی ---
     if random.random() < m["item_ch"]:
         quality = "Rare" if m["rank"] in ("A","A+","S","S-S","SS","SS-S","SSS") else "Common"
         name, q = grant_item(u.id, quality)
@@ -404,7 +400,6 @@ async def cmd_complete(update: Update, ctx):
         p["crystal"] += 50
         drops.append("✨ +50 Crystal")
 
-    # --- زنجیره‌ای ---
     if m["chain_total"] > 0 and m["chain_step"] < m["chain_total"]:
         stage_soul = m["soul"] // m["chain_total"]
         stage_crystal = m["crystal"] // m["chain_total"]
@@ -414,7 +409,6 @@ async def cmd_complete(update: Update, ctx):
         add_xp(p, 50)
         save_player(p)
 
-        # آزادسازی رفرال pending
         released = release_ref_pending(u.id)
         if released:
             drops.append(f"👥 +{fmt(released)} Soul رفرال")
@@ -438,7 +432,6 @@ async def cmd_complete(update: Update, ctx):
                 f"مرحله بعد: /complete {mid}\n" + " ".join(drops))
         return
 
-    # --- مأموریت عادی ---
     p["soul"] += m["soul"]; p["crystal"] += m["crystal"]; p["mission_score"] += 1
     add_xp(p, 50)
     save_player(p)
@@ -638,7 +631,6 @@ async def cmd_fight(update: Update, ctx):
         dodge = max(dodge, eff.get("dodge", 0.0))
         stun = max(stun, eff.get("stun", 0.0))
 
-    # --- سقف تعادل ---
     dmg_mult = min(MAX_DMG_MULT, dmg_mult)
     dmg_reduce = min(MAX_DMG_REDUCE, dmg_reduce)
 
@@ -689,16 +681,32 @@ async def cmd_ref(update: Update, ctx):
         f"شانس Divine: +{bonus}% (سقف ۴۵٪)",
         reply_markup=back_keyboard())
 
-async def cmd_top(update: Update, ctx):
+async def cmd_top(update: Update, ctx, page=0):
     c = db()
-    ts = c.execute("SELECT uid,username,soul FROM players ORDER BY soul DESC LIMIT 5").fetchall()
-    tl = c.execute("SELECT uid,username,level FROM players ORDER BY level DESC LIMIT 5").fetchall()
+    total = c.execute("SELECT COUNT(*) n FROM players").fetchone()["n"]
+    total_pages = max(1, (total + TOP_PER_PAGE - 1) // TOP_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    ts = c.execute("SELECT uid,username,soul FROM players ORDER BY soul DESC LIMIT ? OFFSET ?",
+                   (TOP_PER_PAGE, page * TOP_PER_PAGE)).fetchall()
+    tl = c.execute("SELECT uid,username,level FROM players ORDER BY level DESC LIMIT ? OFFSET ?",
+                   (TOP_PER_PAGE, page * TOP_PER_PAGE)).fetchall()
     c.close()
-    txt = "📊 برترین‌ها:\n\n💰 غنی‌ترین:\n"
-    for i, r in enumerate(ts, 1): txt += f"{i}. {r['username'] or r['uid']} — {fmt(r['soul'])}\n"
+    txt = f"📊 برترین‌ها — صفحه {page+1}/{total_pages}\n\n💰 غنی‌ترین:\n"
+    for i, r in enumerate(ts, page * TOP_PER_PAGE + 1):
+        txt += f"{i}. {r['username'] or r['uid']} — {fmt(r['soul'])}\n"
     txt += "\n⭐ بالاترین سطح:\n"
-    for i, r in enumerate(tl, 1): txt += f"{i}. {r['username'] or r['uid']} — Lv{r['level']}\n"
-    await update.message.reply_text(txt, reply_markup=back_keyboard())
+    for i, r in enumerate(tl, page * TOP_PER_PAGE + 1):
+        txt += f"{i}. {r['username'] or r['uid']} — Lv{r['level']}\n"
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"top_{page-1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"top_{page+1}"))
+    kb = []
+    if nav:
+        kb.append(nav)
+    kb.append([InlineKeyboardButton("🔙", callback_data="menu")])
+    await _send(update, txt, reply_markup=InlineKeyboardMarkup(kb))
 
 async def cmd_ult(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
@@ -731,20 +739,36 @@ async def cmd_ult(update: Update, ctx):
     await update.message.reply_text(
         f"🏆 +{fmt(soul_r)} Soul\n+{fmt(cr_r)} Crystal\n+{ULT_XP} XP\n🎁 {q}")
 
-async def cmd_shop(update: Update, ctx):
+async def cmd_shop(update: Update, ctx, page=0):
     u = update.effective_user; p = get_player(u.id)
-    c = db(); items = c.execute("SELECT * FROM item_catalog WHERE owner_only=0").fetchall(); c.close()
-    if not items:
-        await update.message.reply_text("🛒 خالی. مالک اضافه کند.", reply_markup=back_keyboard()); return
-    txt = f"🛒 فروشگاه\n💰 {fmt(p['soul'])} Soul\n\n"
+    c = db()
+    total = c.execute("SELECT COUNT(*) n FROM item_catalog WHERE owner_only=0").fetchone()["n"]
+    if total == 0:
+        c.close()
+        await _send(update, "🛒 خالی. مالک اضافه کند.", reply_markup=back_keyboard())
+        return
+    total_pages = (total + SHOP_PER_PAGE - 1) // SHOP_PER_PAGE
+    page = max(0, min(page, total_pages - 1))
+    items = c.execute("SELECT * FROM item_catalog WHERE owner_only=0 LIMIT ? OFFSET ?",
+                      (SHOP_PER_PAGE, page * SHOP_PER_PAGE)).fetchall()
+    c.close()
+    txt = f"🛒 فروشگاه — صفحه {page+1}/{total_pages}\n💰 {fmt(p['soul'])} Soul\n\n"
     rows = []
     for it in items:
         txt += f"#{it['id']} {it['name']} ({it['quality']}) — 💰 {fmt(it['price_soul'])}"
-        if it["price_crystal"] > 0: txt += f" | 🔮 {fmt(it['price_crystal'])}"
+        if it["price_crystal"] > 0:
+            txt += f" | 🔮 {fmt(it['price_crystal'])}"
         txt += "\n"
         rows.append([InlineKeyboardButton(f"خرید {it['name']}", callback_data=f"buy_{it['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"shop_{page-1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"shop_{page+1}"))
+    if nav:
+        rows.append(nav)
     rows.append([InlineKeyboardButton("🔙", callback_data="menu")])
-    await update.message.reply_text(txt, reply_markup=InlineKeyboardMarkup(rows))
+    await _send(update, txt, reply_markup=InlineKeyboardMarkup(rows))
 
 async def cmd_inv(update: Update, ctx):
     u = update.effective_user
@@ -839,11 +863,16 @@ async def callback_handler(update: Update, ctx):
             f"👥 https://t.me/{bu}?start=ref_{u.id}\nتعداد: {p['ref_count']}\nدر انتظار: {fmt(p['ref_pending'])}",
             reply_markup=back_keyboard())
     elif d == "ult_menu": await q.edit_message_text("/ult", reply_markup=back_keyboard())
-    elif d == "shop": await q.edit_message_text("/shop", reply_markup=back_keyboard())
-    elif d == "top":
-        c = db(); ts = c.execute("SELECT uid,username,soul FROM players ORDER BY soul DESC LIMIT 5").fetchall(); c.close()
-        txt = "📊\n" + "".join(f"{i}. {r['username'] or r['uid']} — {fmt(r['soul'])}\n" for i, r in enumerate(ts, 1))
-        await q.edit_message_text(txt, reply_markup=back_keyboard())
+    elif d == "shop": await cmd_shop(q, ctx, 0)
+    elif d.startswith("shop_"):
+        try: page = int(d.replace("shop_", ""))
+        except: page = 0
+        await cmd_shop(q, ctx, page)
+    elif d == "top": await cmd_top(q, ctx, 0)
+    elif d.startswith("top_"):
+        try: page = int(d.replace("top_", ""))
+        except: page = 0
+        await cmd_top(q, ctx, page)
     elif d == "class": await q.edit_message_text("🏫 /class", reply_markup=class_keyboard())
     elif d.startswith("cls_"):
         p = get_player(u.id)
@@ -876,7 +905,6 @@ async def callback_handler(update: Update, ctx):
 
 async def handle_text(update: Update, ctx):
     t = update.message.text.lower()
-    # --- بررسی حداقل اعضای گروه با cache ---
     if update.message.chat.type in ("group", "supergroup"):
         chat_id = update.message.chat.id
         cached = _group_cache.get(chat_id)
@@ -899,11 +927,11 @@ class Health(BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
     def log_message(self, *a): pass
 
-def main():
+async def main():
     init_db()
-    asyncio.set_event_loop(asyncio.new_event_loop())
     port = int(os.getenv("PORT", "10000"))
-    threading.Thread(target=lambda: HTTPServer(("0.0.0.0", port), Health).serve_forever(), daemon=True).start()
+    webhook_url = os.getenv("WEBHOOK_URL", "").rstrip("/")
+    
     app = Application.builder().token(TOKEN).build()
     handlers = [
         ("start", cmd_start), ("me", cmd_me), ("help", cmd_help),
@@ -922,8 +950,29 @@ def main():
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(InlineQueryHandler(inline_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    print("🤖 Ready")
-    app.run_polling()
+    
+    threading.Thread(
+        target=lambda: HTTPServer(("0.0.0.0", port), Health).serve_forever(),
+        daemon=True
+    ).start()
+    
+    if webhook_url:
+        print(f"🤖 Webhook mode: {webhook_url}/{TOKEN}")
+        await app.bot.set_webhook(
+            f"{webhook_url}/{TOKEN}",
+            drop_pending_updates=True,
+            allowed_updates=Update.ALL_TYPES
+        )
+        await app.run_webhook(
+            listen="0.0.0.0",
+            port=port,
+            webhook_url=f"{webhook_url}/{TOKEN}",
+            url_path=TOKEN,
+            allowed_updates=Update.ALL_TYPES
+        )
+    else:
+        print("🤖 Polling mode")
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
