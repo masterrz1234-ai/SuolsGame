@@ -1,4 +1,4 @@
-import asyncio, sqlite3, random, os, threading, json
+import asyncio, sqlite3, random, os, threading, json, time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResultArticle, InputTextMessageContent
@@ -32,9 +32,7 @@ DIAMOND_BASE = 40000
 DIAMOND_HIGH = 50000
 DIAMOND_THRESHOLD = 4
 TAX_DEVICE = 0.10
-TAX_OTHER = 0.15
 MAX_ACTIVE = 3
-BOARD_SIZE = 7
 REFRESH_H = 4
 ULT_SOUL = 1_000_000
 ULT_CRYSTAL = 100_000
@@ -53,9 +51,32 @@ SKILL_TREE = {
     "Rogue": ["Backstab","Poison Blade","Shadow Step"],
     "Knight": ["Shield Bash","Iron Will","Taunt"],
 }
+SKILL_EFFECTS = {
+    "Fireball":       {"dmg_mult": 1.20, "desc": "+۲۰٪ دمیج"},
+    "Frost Nova":     {"def_bonus": 4,   "desc": "+۴ دفاع"},
+    "Arcane Shield":  {"dmg_reduce": 0.15,"desc": "۱۵٪ کاهش آسیب"},
+    "Holy Light":     {"heal": 25,       "desc": "۲۵ HP درمان اول"},
+    "Divine Shield":  {"dmg_reduce": 0.20,"desc": "۲۰٪ کاهش آسیب"},
+    "Judgment":       {"dmg_mult": 1.15, "desc": "+۱۵٪ دمیج"},
+    "Backstab":       {"first_strike": 40,"desc": "ضربه اول +۴۰"},
+    "Poison Blade":   {"poison": 8,      "desc": "۸ آسیب/راند"},
+    "Shadow Step":    {"dodge": 0.25,    "desc": "۲۵٪ فرار"},
+    "Shield Bash":    {"stun": 0.20,     "desc": "۲۰٪ گیجی دشمن"},
+    "Iron Will":      {"def_bonus": 6,   "desc": "+۶ دفاع"},
+    "Taunt":          {"dmg_reduce": 0.10,"desc": "۱۰٪ کاهش آسیب"},
+}
+# سقف‌های تعادل
+MAX_DMG_MULT = 1.30
+MAX_DMG_REDUCE = 0.30
+
+# --- Cache برای تعداد اعضای گروه ---
+_group_cache = {}  # chat_id -> (count, ts)
+GROUP_CACHE_TTL = 300  # ۵ دقیقه
+
 def db():
-    c = sqlite3.connect(DB)
+    c = sqlite3.connect(DB, timeout=15)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
     return c
 
 def init_db():
@@ -65,6 +86,7 @@ def init_db():
         soul INTEGER DEFAULT 1000, crystal INTEGER DEFAULT 0, diamond REAL DEFAULT 0,
         level INTEGER DEFAULT 1, xp INTEGER DEFAULT 0, mission_score INTEGER DEFAULT 0,
         refresh_count INTEGER DEFAULT 0, ref_count INTEGER DEFAULT 0, ref_by INTEGER,
+        ref_pending INTEGER DEFAULT 0, ref_released INTEGER DEFAULT 0,
         class TEXT DEFAULT NULL, skill_points INTEGER DEFAULT 0, skills TEXT DEFAULT '[]',
         last_daily TEXT, last_hunt TEXT, last_box TEXT, last_word TEXT,
         last_refresh TEXT, last_ult TEXT, last_fight TEXT,
@@ -87,6 +109,17 @@ def init_db():
         owner_only INTEGER DEFAULT 0)""")
     c.execute("""CREATE TABLE IF NOT EXISTS player_items(
         id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, item_id INTEGER, qty INTEGER DEFAULT 1)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS give_log(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER, target_uid INTEGER,
+        amount INTEGER, ts TEXT)""")
+    # --- Migration: ستون‌های جدید اگه جدول قدیمی بود ---
+    cols = [r["name"] for r in c.execute("PRAGMA table_info(players)").fetchall()]
+    if "ref_pending" not in cols:
+        c.execute("ALTER TABLE players ADD COLUMN ref_pending INTEGER DEFAULT 0")
+    if "ref_released" not in cols:
+        c.execute("ALTER TABLE players ADD COLUMN ref_released INTEGER DEFAULT 0")
+        # اگه کاربر قبلاً رفرال داشته و مأموریت کامل کرده، released=1 کن
+        c.execute("UPDATE players SET ref_released=1 WHERE mission_score > 0 AND ref_pending = 0")
     c.commit(); c.close()
 
 def now(): return datetime.now().isoformat()
@@ -107,13 +140,14 @@ def get_player(uid, username=None):
     return dict(p)
 
 def save_player(p):
+    """ذخیره امن — فقط ستون‌های غیرحساس (ref_* فقط با تابع اتمیک)"""
     c = db()
     c.execute("""UPDATE players SET soul=?, crystal=?, diamond=?, level=?, xp=?,
-        mission_score=?, refresh_count=?, ref_count=?, class=?, skill_points=?, skills=?,
+        mission_score=?, refresh_count=?, class=?, skill_points=?, skills=?,
         last_daily=?, last_hunt=?, last_box=?, last_word=?, last_refresh=?, last_ult=?,
         last_fight=?, wins=?, losses=? WHERE uid=?""",
         (p["soul"], p["crystal"], p["diamond"], p["level"], p["xp"],
-         p["mission_score"], p["refresh_count"], p["ref_count"], p["class"],
+         p["mission_score"], p["refresh_count"], p["class"],
          p["skill_points"], p["skills"], p["last_daily"], p["last_hunt"],
          p["last_box"], p["last_word"], p["last_refresh"], p["last_ult"],
          p["last_fight"], p["wins"], p["losses"], p["uid"]))
@@ -158,7 +192,7 @@ def generate_board_for(uid):
     active = c.execute("SELECT COUNT(*) n FROM player_missions WHERE uid=? AND status='active'", (uid,)).fetchone()["n"]
     c.close()
     if active >= MAX_ACTIVE: return []
-    need = min(BOARD_SIZE - active, MAX_ACTIVE - active)
+    need = MAX_ACTIVE - active
     created = []
     for _ in range(need):
         r = weighted_rank(); rw = reward_for(r); cat = random.choice(CATS)
@@ -173,6 +207,38 @@ def generate_board_for(uid):
         c.close()
         created.append((mid, r, cat, rw))
     return created
+
+def grant_item(uid, quality):
+    """آیتم واقعی با کیفیت مطابق رتبه — اگه نبود، پیش‌فرض با همون کیفیت"""
+    c = db()
+    it = c.execute("SELECT * FROM item_catalog WHERE owner_only=0 AND quality=? ORDER BY RANDOM() LIMIT 1",
+                   (quality,)).fetchone()
+    if not it:
+        # fallback: هر آیتم موجود
+        it = c.execute("SELECT * FROM item_catalog WHERE owner_only=0 ORDER BY RANDOM() LIMIT 1").fetchone()
+    if not it:
+        # آیتم پیش‌فرض با کیفیت درخواستی
+        c.execute("INSERT INTO item_catalog(name,quality,price_soul,price_crystal,owner_only) VALUES (?,?,?,?,0)",
+                  ("قطعه روح", quality, 1000, 0))
+        c.commit()
+        it = c.execute("SELECT * FROM item_catalog ORDER BY id DESC LIMIT 1").fetchone()
+    c.execute("INSERT INTO player_items(uid,item_id,qty) VALUES (?,?,1)", (uid, it["id"]))
+    c.commit(); c.close()
+    return it["name"], it["quality"]
+
+def release_ref_pending(uid):
+    """آزادسازی پاداش رفرال در اولین مأموریت — امن و اتمیک"""
+    c = db()
+    row = c.execute("SELECT ref_pending, ref_released FROM players WHERE uid=?", (uid,)).fetchone()
+    if not row or row["ref_released"] or row["ref_pending"] <= 0:
+        c.close()
+        return 0
+    amt = row["ref_pending"]
+    c.execute("UPDATE players SET soul = soul + ?, ref_pending = 0, ref_released = 1 WHERE uid=?",
+              (amt, uid))
+    c.commit(); c.close()
+    return amt
+
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🎯 بورد مأموریت", callback_data="board"),
@@ -222,9 +288,14 @@ async def cmd_start(update: Update, ctx):
             c = db()
             ref = c.execute("SELECT * FROM players WHERE uid=?", (ref_id,)).fetchone()
             if ref:
-                c.execute("UPDATE players SET soul=soul+?, ref_count=ref_count+1 WHERE uid=?", (REF_REWARD, ref_id))
+                # ثبت pending — در اولین مأموریت آزاد می‌شود
+                c.execute("""UPDATE players SET ref_pending = ref_pending + ?,
+                             ref_count = ref_count + 1 WHERE uid=?""", (REF_REWARD, ref_id))
                 c.execute("UPDATE players SET ref_by=? WHERE uid=?", (ref_id, u.id))
                 c.commit()
+                # اگه کاربر دعوت‌شده قبلاً مأموریت کامل کرده، فوراً آزاد کن
+                if p["mission_score"] > 0:
+                    release_ref_pending(ref_id)
             c.close()
             p = get_player(u.id)
     await update.message.reply_text(
@@ -248,22 +319,27 @@ async def cmd_me(update: Update, ctx):
 async def cmd_help(update: Update, ctx):
     await update.message.reply_text(
         "📖 راهنمای کامل SoulsGame\n\n"
-        "🎯 /board — دریافت مأموریت (۷ بورد، ۳ فعال)\n"
+        "🎯 /board — دریافت مأموریت (۳ فعال)\n"
         "⚔ /missions — مأموریت‌های من\n"
         "✅ /complete ID — تکمیل\n❌ /cancel ID — لغو\n"
-        "⛓ /chain — مأموریت زنجیره‌ای\n"
+        "⛓ /chain — مأموریت زنجیره‌ای (۳ مرحله)\n"
+        "🔄 /refresh — بورد جدید (هر ۴ ساعت)\n"
         "💰 /daily /hunt /box /word\n"
-        "💎 /convert AMOUNT — تبدیل Soul به Diamond (مالیات ۱۰٪)\n"
-        "💎 /sell AMOUNT — فروش Diamond به Soul\n"
+        "💎 /convert AMOUNT — تبدیل Soul به Diamond\n"
+        "   نرخ: هر ۴۰,۰۰۰ Soul = ۱ Diamond (تا ۴)\n"
+        "   بالای ۴: هر ۵۰,۰۰۰ Soul = ۱ Diamond\n"
+        "   مالیات ۱۰٪ روی AMOUNT اعمال می‌شود\n"
+        "💎 /sell AMOUNT — فروش Diamond به Soul (مالیات ۱۰٪)\n"
         "🏫 /class /learn NAME — کلاس و مهارت\n"
-        "⚔ /fight — مبارزه\n"
-        "👥 /ref — لینک رفرال\n"
-        "🏆 /ult — رویداد ULT\n"
+        "⚔ /fight — مبارزه (مهارت‌ها فعال)\n"
+        "👥 /ref — لینک رفرال (پاداش با اولین مأموریت)\n"
+        "🏆 /ult — رویداد ULT (سقف برنده)\n"
         "🛒 /shop /inv — فروشگاه و موجودی\n"
         "📊 /top — برترین‌ها\n"
         "👑 /Own — پنل مالک (فقط مالک)\n\n"
-        "💬 بنویس «روح» یا Soul تا جایزه بگیری!",
+        "💬 در گروه‌های ۱۵+ نفره بنویس «روح» یا Soul تا جایزه بگیری!",
         reply_markup=back_keyboard())
+
 async def cmd_board(update: Update, ctx):
     u = update.effective_user
     c = db()
@@ -273,6 +349,9 @@ async def cmd_board(update: Update, ctx):
         await update.message.reply_text("⚠️ حداکثر ۳ مأموریت فعال!\nابتدا /missions و /complete یا /cancel.")
         return
     created = generate_board_for(u.id)
+    if not created:
+        await update.message.reply_text("⚠️ بورد پر است.")
+        return
     txt = "🎯 بورد مأموریت جدید:\n\n"
     for mid, r, cat, rw in created:
         txt += f"#{mid} | رتبه {r} | {cat}\n💰 {fmt(rw['soul'])} | 🔮 {fmt(rw['crystal'])} | ⏱ {rw['duration']}ساعت\n\n"
@@ -290,7 +369,8 @@ async def cmd_missions(update: Update, ctx):
     for r in rows:
         rem = (datetime.fromisoformat(r["deadline"]) - datetime.now()).total_seconds()
         st = f"⏳ {int(rem//3600)}س" if rem > 0 else "✅ آماده"
-        txt += f"#{r['id']} | {r['rank']} | {r['category']} | {st}\n💰 {fmt(r['soul'])} | 🔮 {fmt(r['crystal'])}\n\n"
+        chain = f" ⛓ {r['chain_step']}/{r['chain_total']}" if r["chain_total"] > 0 else ""
+        txt += f"#{r['id']} | {r['rank']} | {r['category']}{chain} | {st}\n💰 {fmt(r['soul'])} | 🔮 {fmt(r['crystal'])}\n\n"
     txt += "/complete ID | /cancel ID"
     await update.message.reply_text(txt)
 
@@ -307,16 +387,70 @@ async def cmd_complete(update: Update, ctx):
         await update.message.reply_text("یافت نشد"); return
     if datetime.now() < datetime.fromisoformat(m["deadline"]):
         await update.message.reply_text("⏳ هنوز آماده نیست"); return
+
     p = get_player(u.id)
     drops = []
-    if random.random() < m["item_ch"]: drops.append("🎁 آیتم")
-    if random.random() < m["box_ch"]: drops.append("📦 جعبه")
-    if random.random() < m["spec_ch"]: drops.append("✨ ویژه")
+
+    # --- آیتم واقعی ---
+    if random.random() < m["item_ch"]:
+        quality = "Rare" if m["rank"] in ("A","A+","S","S-S","SS","SS-S","SSS") else "Common"
+        name, q = grant_item(u.id, quality)
+        drops.append(f"🎁 {name} ({q})")
+    if random.random() < m["box_ch"]:
+        bonus = random.randint(500, 2000)
+        p["soul"] += bonus
+        drops.append(f"📦 +{fmt(bonus)} Soul")
+    if random.random() < m["spec_ch"]:
+        p["crystal"] += 50
+        drops.append("✨ +50 Crystal")
+
+    # --- زنجیره‌ای ---
+    if m["chain_total"] > 0 and m["chain_step"] < m["chain_total"]:
+        stage_soul = m["soul"] // m["chain_total"]
+        stage_crystal = m["crystal"] // m["chain_total"]
+        p["soul"] += stage_soul
+        p["crystal"] += stage_crystal
+        p["mission_score"] += 1
+        add_xp(p, 50)
+        save_player(p)
+
+        # آزادسازی رفرال pending
+        released = release_ref_pending(u.id)
+        if released:
+            drops.append(f"👥 +{fmt(released)} Soul رفرال")
+
+        new_step = m["chain_step"] + 1
+        c = db()
+        if new_step >= m["chain_total"]:
+            c.execute("UPDATE player_missions SET status='done', chain_step=? WHERE id=?", (new_step, mid))
+        else:
+            new_dl = (datetime.now() + timedelta(hours=m["duration_h"])).isoformat()
+            c.execute("UPDATE player_missions SET chain_step=?, started_at=?, deadline=? WHERE id=?",
+                      (new_step, now(), new_dl, mid))
+        c.commit(); c.close()
+        if new_step >= m["chain_total"]:
+            await update.message.reply_text(
+                f"✅ زنجیره کامل شد!\n+{fmt(stage_soul)} Soul | +{fmt(stage_crystal)} Crystal\n" + " ".join(drops))
+        else:
+            await update.message.reply_text(
+                f"⛓ مرحله {m['chain_step']}/{m['chain_total']} انجام شد!\n"
+                f"+{fmt(stage_soul)} Soul | +{fmt(stage_crystal)} Crystal\n"
+                f"مرحله بعد: /complete {mid}\n" + " ".join(drops))
+        return
+
+    # --- مأموریت عادی ---
     p["soul"] += m["soul"]; p["crystal"] += m["crystal"]; p["mission_score"] += 1
-    add_xp(p, 50); save_player(p)
+    add_xp(p, 50)
+    save_player(p)
+
+    released = release_ref_pending(u.id)
+    if released:
+        drops.append(f"👥 +{fmt(released)} Soul رفرال")
+
     c = db(); c.execute("UPDATE player_missions SET status='done' WHERE id=?", (mid,)); c.commit(); c.close()
     await update.message.reply_text(
-        f"✅ تکمیل شد!\n+{fmt(m['soul'])} Soul\n+{fmt(m['crystal'])} Crystal\n{(' '.join(drops)) if drops else ''}\n💰 {fmt(p['soul'])}")
+        f"✅ تکمیل شد!\n+{fmt(m['soul'])} Soul\n+{fmt(m['crystal'])} Crystal\n"
+        f"{(' '.join(drops)) if drops else ''}\n💰 {fmt(p['soul'])}")
 
 async def cmd_cancel(update: Update, ctx):
     u = update.effective_user
@@ -351,12 +485,28 @@ async def cmd_chain(update: Update, ctx):
                now(), (datetime.now()+timedelta(hours=rw["duration"])).isoformat(),
                rw["item_ch"], rw["box_ch"], rw["spec_ch"], 1, total))
     c.commit(); mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]; c.close()
-    await update.message.reply_text(f"⛓ مأموریت زنجیره‌ای #{mid} ({total} مرحله)\nرتبه {rank}\n💰 {fmt(rw['soul']*total)} Soul\n/complete {mid}")
+    await update.message.reply_text(
+        f"⛓ مأموریت زنجیره‌ای #{mid} ({total} مرحله)\nرتبه {rank}\n"
+        f"💰 کل: {fmt(rw['soul']*total)} Soul\nهر مرحله: /complete {mid}")
+
+async def cmd_refresh(update: Update, ctx):
+    u = update.effective_user; p = get_player(u.id)
+    if not can_use(p["last_refresh"], REFRESH_H*3600):
+        await update.message.reply_text(f"⏳ هر {REFRESH_H} ساعت"); return
+    c = db()
+    c.execute("UPDATE player_missions SET status='cancelled' WHERE uid=? AND status='active'", (u.id,))
+    c.commit(); c.close()
+    p["last_refresh"] = now(); p["refresh_count"] += 1; save_player(p)
+    created = generate_board_for(u.id)
+    txt = "🔄 بورد تازه:\n\n" + "".join(
+        f"#{mid} | {r} | {cat} | ⏱{rw['duration']}س\n" for mid, r, cat, rw in created)
+    await update.message.reply_text(txt or "بورد خالی")
 
 async def _earn(update_or_q, kind, is_cb=False):
     u = update_or_q.from_user
     p = get_player(u.id)
     result = None
+    kb = earn_keyboard() if is_cb else None
     if kind == "daily":
         if not can_use(p["last_daily"], 86400): result = "⏳ ۲۴ ساعت"
         else:
@@ -380,17 +530,23 @@ async def _earn(update_or_q, kind, is_cb=False):
         else:
             r = random.randint(10, 50); p["soul"] += r; p["last_word"] = now(); add_xp(p, 5); save_player(p)
             result = f"💬 +{r} Soul\n💰 {fmt(p['soul'])}"
-    if is_cb: await update_or_q.edit_message_text(result, reply_markup=earn_keyboard())
-    else: await update_or_q.message.reply_text(result)
+    if is_cb:
+        await update_or_q.edit_message_text(result, reply_markup=kb)
+    else:
+        await update_or_q.message.reply_text(result)
 
 async def cmd_daily(update, ctx): await _earn(update, "daily")
 async def cmd_hunt(update, ctx): await _earn(update, "hunt")
 async def cmd_box(update, ctx): await _earn(update, "box")
 async def cmd_word(update, ctx): await _earn(update, "word")
+
 async def cmd_convert(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
     if not ctx.args:
-        await update.message.reply_text("/convert 40000\nمالیات ۱۰٪ — نرخ ۴۰k/۵۰k"); return
+        await update.message.reply_text(
+            "/convert 40000\n"
+            "نرخ: ۴۰k → ۱ Diamond (تا ۴) | ۵۰k → ۱ Diamond (بالای ۴)\n"
+            "⚠️ مالیات ۱۰٪ روی مبلغ ورودی اعمال می‌شود"); return
     try: amt = int(ctx.args[0])
     except: await update.message.reply_text("عدد نامعتبر"); return
     if amt < DIAMOND_BASE:
@@ -399,12 +555,18 @@ async def cmd_convert(update: Update, ctx):
         await update.message.reply_text(f"موجودی: {fmt(p['soul'])}"); return
     net = amt * (1 - TAX_DEVICE)
     max_base = DIAMOND_THRESHOLD * DIAMOND_BASE
-    diamonds = net / DIAMOND_BASE if net <= max_base else DIAMOND_THRESHOLD + (net - max_base) / DIAMOND_HIGH
+    if net <= max_base:
+        diamonds = net / DIAMOND_BASE
+    else:
+        diamonds = DIAMOND_THRESHOLD + (net - max_base) / DIAMOND_HIGH
     diamonds = round(diamonds, 3)
     if diamonds < 0.001:
         await update.message.reply_text("کمتر از ۰٫۰۰۱"); return
     p["soul"] -= amt; p["diamond"] += diamonds; save_player(p)
-    await update.message.reply_text(f"💎 {diamonds} Diamond\n💰 {fmt(p['soul'])} Soul")
+    await update.message.reply_text(
+        f"💎 {diamonds} Diamond\n"
+        f"📊 {fmt(amt)} Soul - {fmt(amt*TAX_DEVICE)} مالیات = {fmt(int(net))} خالص\n"
+        f"💰 {fmt(p['soul'])} Soul")
 
 async def cmd_sell(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
@@ -417,7 +579,9 @@ async def cmd_sell(update: Update, ctx):
     gross = amt * DIAMOND_HIGH if amt > DIAMOND_THRESHOLD else amt * DIAMOND_BASE
     net = int(gross * (1 - TAX_DEVICE))
     p["diamond"] -= amt; p["soul"] += net; save_player(p)
-    await update.message.reply_text(f"💎 {amt} → 💰 {fmt(net)} Soul")
+    await update.message.reply_text(
+        f"💎 {amt} → 💰 {fmt(net)} Soul\n"
+        f"📊 {fmt(int(gross))} - {fmt(int(gross*TAX_DEVICE))} مالیات")
 
 async def cmd_class(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
@@ -447,7 +611,7 @@ async def cmd_learn(update: Update, ctx):
     if p["skill_points"] < 1:
         await update.message.reply_text("SP نداری"); return
     sk.append(name); p["skills"] = json.dumps(sk, ensure_ascii=False); p["skill_points"] -= 1; save_player(p)
-    await update.message.reply_text(f"✅ {name} یاد گرفتی")
+    await update.message.reply_text(f"✅ {name} یاد گرفتی\n📖 {SKILL_EFFECTS.get(name,{}).get('desc','')}")
 
 async def cmd_fight(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
@@ -455,21 +619,63 @@ async def cmd_fight(update: Update, ctx):
         await update.message.reply_text("اول /class"); return
     if not can_use(p["last_fight"], 600):
         await update.message.reply_text("⏳ هر ۱۰ دقیقه"); return
+
     cls = CLASSES[p["class"]]
     hp = cls["hp"]; atk = cls["a"]; df = cls["d"]
     enemy_hp = 80 + p["level"]*30; enemy_atk = 15 + p["level"]*3; enemy_def = 5 + p["level"]
-    while hp > 0 and enemy_hp > 0:
-        enemy_hp -= max(1, atk + random.randint(-3,3) - enemy_def//2)
+
+    skills = json.loads(p["skills"] or "[]")
+    dmg_mult = 1.0; dmg_reduce = 0.0; def_bonus = 0; first_strike = 0
+    heal = 0; poison = 0; dodge = 0.0; stun = 0.0
+    for s in skills:
+        eff = SKILL_EFFECTS.get(s, {})
+        dmg_mult *= eff.get("dmg_mult", 1.0)
+        dmg_reduce += eff.get("dmg_reduce", 0.0)
+        def_bonus += eff.get("def_bonus", 0)
+        first_strike += eff.get("first_strike", 0)
+        heal += eff.get("heal", 0)
+        poison += eff.get("poison", 0)
+        dodge = max(dodge, eff.get("dodge", 0.0))
+        stun = max(stun, eff.get("stun", 0.0))
+
+    # --- سقف تعادل ---
+    dmg_mult = min(MAX_DMG_MULT, dmg_mult)
+    dmg_reduce = min(MAX_DMG_REDUCE, dmg_reduce)
+
+    hp += heal
+    df += def_bonus
+    enemy_hp -= first_strike
+
+    rounds = 0
+    log = []
+    while hp > 0 and enemy_hp > 0 and rounds < 50:
+        rounds += 1
+        player_dmg = max(1, int((atk + random.randint(-3,3) - enemy_def//2) * dmg_mult))
+        enemy_hp -= player_dmg
+        if poison > 0 and enemy_hp > 0:
+            enemy_hp -= poison
+            log.append(f"☠️ سم -{poison}")
         if enemy_hp <= 0: break
-        hp -= max(1, enemy_atk + random.randint(-3,3) - df//2)
+        if random.random() < dodge:
+            log.append("💨 فرار")
+            continue
+        if random.random() < stun:
+            log.append("💫 دشمن گیج")
+            continue
+        enemy_dmg = max(1, enemy_atk + random.randint(-3,3) - df//2)
+        enemy_dmg = int(enemy_dmg * (1 - dmg_reduce))
+        hp -= enemy_dmg
+
     p["last_fight"] = now()
     if enemy_hp <= 0:
         reward = 300 + p["level"]*50
         p["soul"] += reward; p["wins"] += 1; add_xp(p, 30); save_player(p)
-        await update.message.reply_text(f"⚔ پیروز شدی!\n+{fmt(reward)} Soul\n❤️ HP: {hp}")
+        await update.message.reply_text(
+            f"⚔ پیروز شدی!\n+{fmt(reward)} Soul\n❤️ HP: {hp}\n"
+            f"🔄 راندها: {rounds}\n" + "\n".join(log[:5]))
     else:
         p["losses"] += 1; save_player(p)
-        await update.message.reply_text(f"💀 باختی!\n❤️ HP: {hp}")
+        await update.message.reply_text(f"💀 باختی!\n❤️ HP: {hp}\n🔄 راندها: {rounds}")
 
 async def cmd_ref(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
@@ -477,7 +683,10 @@ async def cmd_ref(update: Update, ctx):
     link = f"https://t.me/{bu}?start=ref_{u.id}"
     bonus = min(45, p["ref_count"]*1)
     await update.message.reply_text(
-        f"👥 لینک:\n{link}\n\nهر نفر: {fmt(REF_REWARD)} Soul\nتعداد: {p['ref_count']}\nشانس Divine: +{bonus}% (سقف ۴۵٪)",
+        f"👥 لینک:\n{link}\n\n"
+        f"هر نفر: {fmt(REF_REWARD)} Soul (با اولین مأموریت کامل)\n"
+        f"تعداد: {p['ref_count']}\nدر انتظار: {fmt(p['ref_pending'])}\n"
+        f"شانس Divine: +{bonus}% (سقف ۴۵٪)",
         reply_markup=back_keyboard())
 
 async def cmd_top(update: Update, ctx):
@@ -498,16 +707,30 @@ async def cmd_ult(update: Update, ctx):
         await update.message.reply_text("🏆 ULT فعال نیست", reply_markup=back_keyboard()); return
     if not can_use(p["last_ult"], 86400):
         await update.message.reply_text("⏳ روزی یکبار"); return
-    c = db(); already = c.execute("SELECT * FROM ult_participants WHERE event_id=? AND uid=?", (ev["id"], u.id)).fetchone(); c.close()
+    c = db()
+    already = c.execute("SELECT * FROM ult_participants WHERE event_id=? AND uid=?", (ev["id"], u.id)).fetchone()
+    count = c.execute("SELECT COUNT(*) n FROM ult_participants WHERE event_id=?", (ev["id"],)).fetchone()["n"]
+    c.close()
     if already:
         await update.message.reply_text("قبلاً شرکت کردی"); return
+    if count >= ev["max_winners"]:
+        await update.message.reply_text("⚠️ ظرفیت ULT پر شد!", reply_markup=back_keyboard()); return
+
     c = db(); c.execute("INSERT INTO ult_participants(event_id,uid) VALUES (?,?)", (ev["id"], u.id)); c.commit(); c.close()
     p["last_ult"] = now()
+
     ch = 0.20 + min(0.25, p["ref_count"]*0.01)
-    q = "Divine" if random.random() < ch else "Legendary"
-    p["soul"] += ULT_SOUL; p["crystal"] += ULT_CRYSTAL; add_xp(p, ULT_XP); save_player(p)
-    c = db(); c.execute("UPDATE ult_participants SET accepted=1, completed_at=? WHERE event_id=? AND uid=?", (now(), ev["id"], u.id)); c.commit(); c.close()
-    await update.message.reply_text(f"🏆 +{fmt(ULT_SOUL)} Soul\n+{fmt(ULT_CRYSTAL)} Crystal\n+{ULT_XP} XP\n🎁 {q}")
+    if random.random() < ch:
+        q = "Divine"; soul_r, cr_r = ULT_SOUL * 2, ULT_CRYSTAL * 2
+    else:
+        q = "Legendary"; soul_r, cr_r = ULT_SOUL, ULT_CRYSTAL
+
+    p["soul"] += soul_r; p["crystal"] += cr_r; add_xp(p, ULT_XP); save_player(p)
+    c = db(); c.execute("UPDATE ult_participants SET accepted=1, completed_at=? WHERE event_id=? AND uid=?",
+                        (now(), ev["id"], u.id)); c.commit(); c.close()
+    await update.message.reply_text(
+        f"🏆 +{fmt(soul_r)} Soul\n+{fmt(cr_r)} Crystal\n+{ULT_XP} XP\n🎁 {q}")
+
 async def cmd_shop(update: Update, ctx):
     u = update.effective_user; p = get_player(u.id)
     c = db(); items = c.execute("SELECT * FROM item_catalog WHERE owner_only=0").fetchall(); c.close()
@@ -550,12 +773,14 @@ async def cmd_additem(update: Update, ctx):
     text = " ".join(ctx.args) if ctx.args else ""
     parts = text.split("|")
     if len(parts) < 3:
-        await update.message.reply_text("/additem NAME|QUALITY|PRICE_SOUL|PRICE_CRYSTAL"); return
+        await update.message.reply_text("/additem NAME|QUALITY|PRICE_SOUL|PRICE_CRYSTAL|OWNER_ONLY(0/1)"); return
     name = parts[0].strip(); q = parts[1].strip()
     ps = int(parts[2]) if parts[2].isdigit() else 0
     pc = int(parts[3]) if len(parts)>3 and parts[3].isdigit() else 0
-    c = db(); c.execute("INSERT INTO item_catalog(name,quality,price_soul,price_crystal,owner_only) VALUES (?,?,?,?,0)", (name,q,ps,pc)); c.commit(); c.close()
-    await update.message.reply_text(f"✅ {name}")
+    oo = 1 if len(parts)>4 and parts[4].strip() == "1" else 0
+    c = db(); c.execute("INSERT INTO item_catalog(name,quality,price_soul,price_crystal,owner_only) VALUES (?,?,?,?,?)",
+                        (name,q,ps,pc,oo)); c.commit(); c.close()
+    await update.message.reply_text(f"✅ {name} ({q}) owner_only={oo}")
 
 async def cmd_addult(update: Update, ctx):
     if not is_owner(update.effective_user.id): return
@@ -569,8 +794,13 @@ async def cmd_give(update: Update, ctx):
         await update.message.reply_text("/give UID AMOUNT"); return
     try: uid = int(ctx.args[0]); amt = int(ctx.args[1])
     except: await update.message.reply_text("عدد بد"); return
-    c = db(); c.execute("UPDATE players SET soul=soul+? WHERE uid=?", (amt, uid)); c.commit(); c.close()
-    await update.message.reply_text(f"✅ {fmt(amt)} Soul به {uid}")
+    c = db()
+    c.execute("UPDATE players SET soul=soul+? WHERE uid=?", (amt, uid))
+    c.execute("INSERT INTO give_log(owner_id, target_uid, amount, ts) VALUES (?,?,?,?)",
+              (update.effective_user.id, uid, amt, now()))
+    c.commit(); c.close()
+    await update.message.reply_text(f"✅ {fmt(amt)} Soul به {uid}\n📝 لاگ ثبت شد")
+
 async def inline_query(update: Update, ctx):
     q = update.inline_query.query.strip()
     results = []
@@ -582,11 +812,12 @@ async def inline_query(update: Update, ctx):
                 description=f"💰 {fmt(u['soul'])} | ⭐ Lv{u['level']}",
                 input_message_content=InputTextMessageContent(
                     f"👤 {u['username'] or u['uid']}\n💰 {fmt(u['soul'])} Soul\n🔮 {fmt(u['crystal'])}\n💎 {u['diamond']:.3f}\n⭐ Lv{u['level']}")))
-    else:
-        pages = [("درباره SoulsGame","معرفی"),("ارزها","Soul/Crystal/Diamond"),("مأموریت‌ها","۷ بورد ۱۷ رتبه"),("کلاس‌ها","Mage/Paladin/Rogue/Knight"),("ULT و رفرال","پاداش و لینک")]
-        for i, (t, d) in enumerate(pages):
-            results.append(InlineQueryResultArticle(id=f"page_{i}", title=t, description=d, input_message_content=InputTextMessageContent(f"📖 {t}\n\n{d}\n\nصفحه {i+1}/5")))
-        results.append(InlineQueryResultArticle(id="me", title="پروفایل من", description="برای خودت", input_message_content=InputTextMessageContent("برای پروفایل خودت /me بزن")))
+        await update.answer_inline_query(results, cache_time=0)
+        return
+    pages = [("درباره SoulsGame","معرفی"),("ارزها","Soul/Crystal/Diamond"),("مأموریت‌ها","۳ فعال، ۱۷ رتبه"),("کلاس‌ها","Mage/Paladin/Rogue/Knight"),("ULT و رفرال","پاداش و لینک")]
+    for i, (t, d) in enumerate(pages):
+        results.append(InlineQueryResultArticle(id=f"page_{i}", title=t, description=d, input_message_content=InputTextMessageContent(f"📖 {t}\n\n{d}\n\nصفحه {i+1}/5")))
+    results.append(InlineQueryResultArticle(id="me", title="پروفایل من", description="برای خودت", input_message_content=InputTextMessageContent("برای پروفایل خودت /me بزن")))
     await update.answer_inline_query(results, cache_time=1)
 
 async def callback_handler(update: Update, ctx):
@@ -604,7 +835,9 @@ async def callback_handler(update: Update, ctx):
     elif d == "convert_menu": await q.edit_message_text("💎 /convert 40000 یا /sell 1", reply_markup=back_keyboard())
     elif d == "ref":
         p = get_player(u.id); bu = (await ctx.bot.get_me()).username
-        await q.edit_message_text(f"👥 https://t.me/{bu}?start=ref_{u.id}\nتعداد: {p['ref_count']}", reply_markup=back_keyboard())
+        await q.edit_message_text(
+            f"👥 https://t.me/{bu}?start=ref_{u.id}\nتعداد: {p['ref_count']}\nدر انتظار: {fmt(p['ref_pending'])}",
+            reply_markup=back_keyboard())
     elif d == "ult_menu": await q.edit_message_text("/ult", reply_markup=back_keyboard())
     elif d == "shop": await q.edit_message_text("/shop", reply_markup=back_keyboard())
     elif d == "top":
@@ -622,14 +855,15 @@ async def callback_handler(update: Update, ctx):
         if name in sk or p["skill_points"] < 1: await q.edit_message_text("نمی‌شه", reply_markup=back_keyboard()); return
         if name not in SKILL_TREE.get(p["class"],[]): await q.edit_message_text("نیست", reply_markup=back_keyboard()); return
         sk.append(name); p["skills"] = json.dumps(sk, ensure_ascii=False); p["skill_points"] -= 1; save_player(p)
-        await q.edit_message_text(f"✅ {name}", reply_markup=back_keyboard())
+        await q.edit_message_text(f"✅ {name}\n📖 {SKILL_EFFECTS.get(name,{}).get('desc','')}", reply_markup=back_keyboard())
     elif d.startswith("buy_"):
         try: iid = int(d.replace("buy_",""))
         except: await q.edit_message_text("خطا", reply_markup=back_keyboard()); return
         c = db(); it = c.execute("SELECT * FROM item_catalog WHERE id=? AND owner_only=0", (iid,)).fetchone(); c.close()
         if not it: await q.edit_message_text("یافت نشد", reply_markup=back_keyboard()); return
         p = get_player(u.id)
-        if p["soul"] < it["price_soul"] or p["crystal"] < it["price_crystal"]: await q.edit_message_text("موجودی کم", reply_markup=back_keyboard()); return
+        if p["soul"] < it["price_soul"] or p["crystal"] < it["price_crystal"]:
+            await q.edit_message_text("موجودی کم", reply_markup=back_keyboard()); return
         p["soul"] -= it["price_soul"]; p["crystal"] -= it["price_crystal"]; save_player(p)
         c = db(); c.execute("INSERT INTO player_items(uid,item_id,qty) VALUES (?,?,1)", (u.id, iid)); c.commit(); c.close()
         await q.edit_message_text(f"🛒 {it['name']}", reply_markup=back_keyboard())
@@ -637,12 +871,29 @@ async def callback_handler(update: Update, ctx):
         if not is_owner(u.id): return
         c = db(); t = c.execute("SELECT COUNT(*) n, SUM(soul) s FROM players").fetchone(); c.close()
         await q.edit_message_text(f"📊 بازیکن‌ها: {t['n']}\n💰 {fmt(t['s'] or 0)}", reply_markup=back_keyboard())
-    elif d == "own_item": await q.edit_message_text("/additem NAME|Q|SOUL|CR", reply_markup=back_keyboard())
+    elif d == "own_item": await q.edit_message_text("/additem NAME|Q|SOUL|CR|OWNER_ONLY", reply_markup=back_keyboard())
     elif d == "own_ult": await q.edit_message_text("/addult MW", reply_markup=back_keyboard())
 
 async def handle_text(update: Update, ctx):
     t = update.message.text.lower()
-    if "روح" in t or "soul" in t: await _earn(update, "word")
+    # --- بررسی حداقل اعضای گروه با cache ---
+    if update.message.chat.type in ("group", "supergroup"):
+        chat_id = update.message.chat.id
+        cached = _group_cache.get(chat_id)
+        now_ts = time.time()
+        if cached and now_ts - cached[1] < GROUP_CACHE_TTL:
+            cnt = cached[0]
+        else:
+            try:
+                cnt = await ctx.bot.get_chat_member_count(chat_id)
+                _group_cache[chat_id] = (cnt, now_ts)
+            except Exception:
+                return
+        if cnt < MIN_GROUP_MEMBERS:
+            return
+    if "روح" in t or "soul" in t:
+        await _earn(update, "word")
+
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
@@ -658,6 +909,7 @@ def main():
         ("start", cmd_start), ("me", cmd_me), ("help", cmd_help),
         ("board", cmd_board), ("missions", cmd_missions),
         ("complete", cmd_complete), ("cancel", cmd_cancel), ("chain", cmd_chain),
+        ("refresh", cmd_refresh),
         ("daily", cmd_daily), ("hunt", cmd_hunt), ("box", cmd_box), ("word", cmd_word),
         ("convert", cmd_convert), ("sell", cmd_sell),
         ("class", cmd_class), ("learn", cmd_learn), ("fight", cmd_fight),
